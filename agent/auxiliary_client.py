@@ -872,8 +872,64 @@ class _CodexCompletionsAdapter:
         except Exception as exc:
             if timed_out.is_set():
                 raise TimeoutError(_timeout_message()) from exc
-            logger.debug("Codex auxiliary Responses API call failed: %s", exc)
-            raise
+            err_text = str(exc)
+            if (
+                isinstance(exc, TypeError)
+                and "'NoneType' object is not iterable" in err_text
+            ):
+                logger.debug(
+                    "Codex auxiliary Responses stream hit NoneType parser bug; "
+                    "falling back to raw ChatGPT Codex SSE"
+                )
+                from agent.codex_runtime import _raw_chatgpt_codex_sse_stream
+
+                # Reuse the battle-tested raw SSE fallback from the main Codex
+                # runtime. The ChatGPT Codex backend can emit valid streamed
+                # items while the final response.completed frame has output=null,
+                # which crashes the OpenAI SDK parser before our backfill logic
+                # below can run.
+                _shim = SimpleNamespace(
+                    api_key=getattr(self._client, "api_key", None),
+                    base_url=getattr(self._client, "base_url", None),
+                    provider="openai-codex",
+                    _codex_stream_last_event_ts=None,
+                    _touch_activity=lambda *_args, **_kwargs: None,
+                )
+                final = _raw_chatgpt_codex_sse_stream(_shim, resp_kwargs)
+
+                def _fallback_get(obj: Any, key: str, default: Any = None) -> Any:
+                    val = getattr(obj, key, None)
+                    if val is None and isinstance(obj, dict):
+                        val = obj.get(key, default)
+                    return val if val is not None else default
+
+                for item in getattr(final, "output", []) or []:
+                    item_type = _fallback_get(item, "type")
+                    if item_type == "message":
+                        for part in (_fallback_get(item, "content") or []):
+                            ptype = _fallback_get(part, "type")
+                            if ptype in {"output_text", "text"}:
+                                text_parts.append(_fallback_get(part, "text", ""))
+                    elif item_type == "function_call":
+                        tool_calls_raw.append(SimpleNamespace(
+                            id=_fallback_get(item, "call_id", ""),
+                            type="function",
+                            function=SimpleNamespace(
+                                name=_fallback_get(item, "name", ""),
+                                arguments=_fallback_get(item, "arguments", "{}"),
+                            ),
+                        ))
+
+                resp_usage = getattr(final, "usage", None)
+                if resp_usage:
+                    usage = SimpleNamespace(
+                        prompt_tokens=getattr(resp_usage, "input_tokens", 0),
+                        completion_tokens=getattr(resp_usage, "output_tokens", 0),
+                        total_tokens=getattr(resp_usage, "total_tokens", 0),
+                    )
+            else:
+                logger.debug("Codex auxiliary Responses API call failed: %s", exc)
+                raise
         finally:
             if timeout_timer is not None:
                 timeout_timer.cancel()

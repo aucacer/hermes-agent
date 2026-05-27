@@ -101,10 +101,14 @@ class ResponsesApiTransport(ProviderTransport):
                 payload_messages,
                 is_xai_responses=is_xai_responses,
             ),
-            "tools": response_tools,
             "store": False,
         }
+        # The OpenAI SDK's Responses stream helper does not accept
+        # tools=None: it blindly iterates the value in _make_tools(), raising
+        # TypeError: 'NoneType' object is not iterable. Omit the field when
+        # Hermes has no active tools for this request.
         if response_tools:
+            kwargs["tools"] = response_tools
             kwargs["tool_choice"] = "auto"
             kwargs["parallel_tool_calls"] = True
 

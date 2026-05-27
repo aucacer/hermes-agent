@@ -26,6 +26,135 @@ from typing import Any, Dict, List
 logger = logging.getLogger(__name__)
 
 
+def _to_namespace(value: Any) -> Any:
+    """Recursively convert dict/list response payloads to attribute objects."""
+    if isinstance(value, dict):
+        return SimpleNamespace(**{k: _to_namespace(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return [_to_namespace(v) for v in value]
+    return value
+
+
+def _raw_chatgpt_codex_sse_stream(agent, api_kwargs: dict):
+    """Read ChatGPT Codex Responses SSE directly, bypassing SDK parser bugs.
+
+    chatgpt.com/backend-api/codex can emit valid output items in stream events
+    while the final response.completed frame has output=null. The OpenAI SDK
+    tries to iterate that null field and raises TypeError. Read the SSE stream
+    directly and synthesize a Responses-like object from output_item.done or
+    text deltas.
+    """
+    import httpx
+
+    body = dict(api_kwargs)
+    timeout = body.pop("timeout", None)
+    extra_headers = body.pop("extra_headers", None)
+    body["stream"] = True
+
+    headers = {
+        "Authorization": f"Bearer {agent.api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
+    if isinstance(extra_headers, dict):
+        headers.update({str(k): str(v) for k, v in extra_headers.items() if k and v is not None})
+
+    base_url = str(getattr(agent, "base_url", "") or "https://chatgpt.com/backend-api/codex").rstrip("/")
+    url = f"{base_url}/responses"
+    request_timeout = timeout if isinstance(timeout, (int, float)) and timeout else 120
+
+    terminal_response: dict[str, Any] | None = None
+    collected_output_items: list[Any] = []
+    collected_text_deltas: list[str] = []
+
+    with httpx.stream("POST", url, headers=headers, json=body, timeout=request_timeout) as response:
+        if response.status_code >= 400:
+            text = response.read().decode("utf-8", errors="replace")
+            from openai import APIStatusError
+            raise APIStatusError(
+                f"ChatGPT Codex backend returned HTTP {response.status_code}: {text}",
+                response=response,
+                body=text,
+            )
+
+        current_event: str | None = None
+        data_lines: list[str] = []
+
+        def flush_event() -> None:
+            nonlocal current_event, data_lines, terminal_response
+            if not data_lines:
+                current_event = None
+                return
+            raw = "\n".join(data_lines).strip()
+            data_lines = []
+            if not raw or raw == "[DONE]":
+                current_event = None
+                return
+            try:
+                payload = json.loads(raw)
+            except Exception:
+                current_event = None
+                return
+            event_type = payload.get("type") or current_event
+            agent._codex_stream_last_event_ts = time.time()
+            agent._touch_activity("receiving raw Codex stream response")
+
+            if event_type == "error":
+                from run_agent import _StreamErrorEvent
+                raise _StreamErrorEvent(
+                    str(payload.get("message") or payload.get("error") or "stream emitted error event"),
+                    code=payload.get("code"),
+                    param=payload.get("param"),
+                )
+            if event_type == "response.output_item.done":
+                item = payload.get("item")
+                if item is not None:
+                    collected_output_items.append(item)
+            elif event_type == "response.output_text.delta":
+                delta = payload.get("delta")
+                if isinstance(delta, str) and delta:
+                    collected_text_deltas.append(delta)
+                    try:
+                        agent._fire_stream_delta(delta)
+                    except Exception:
+                        pass
+            elif event_type in {"response.completed", "response.incomplete", "response.failed"}:
+                resp = payload.get("response")
+                if isinstance(resp, dict):
+                    terminal_response = resp
+            current_event = None
+
+        for line in response.iter_lines():
+            if line == "":
+                flush_event()
+                continue
+            if line.startswith("event:"):
+                current_event = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].lstrip())
+        flush_event()
+
+    if terminal_response is None:
+        terminal_response = {"status": "completed"}
+
+    output = terminal_response.get("output")
+    if not isinstance(output, list) or not output:
+        if collected_output_items:
+            terminal_response["output"] = collected_output_items
+        elif collected_text_deltas:
+            terminal_response["output"] = [{
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "".join(collected_text_deltas)}],
+            }]
+
+    if "output_text" not in terminal_response and collected_text_deltas:
+        terminal_response["output_text"] = "".join(collected_text_deltas)
+
+    return _to_namespace(terminal_response)
+
+
 def run_codex_app_server_turn(
     agent,
     *,
@@ -287,6 +416,19 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 exc,
             )
             return agent._run_codex_create_stream_fallback(api_kwargs, client=active_client)
+        except TypeError as exc:
+            err_text = str(exc)
+            if (
+                "'NoneType' object is not iterable" in err_text
+                and getattr(agent, "provider", None) == "openai-codex"
+            ):
+                logger.debug(
+                    "OpenAI SDK Responses stream hit NoneType parser bug; "
+                    "falling back to raw ChatGPT Codex SSE. %s",
+                    agent._client_log_context(),
+                )
+                return _raw_chatgpt_codex_sse_stream(agent, api_kwargs)
+            raise
         except RuntimeError as exc:
             err_text = str(exc)
             missing_completed = "response.completed" in err_text

@@ -2372,6 +2372,44 @@ class TestCodexAdapterReasoningTranslation:
         assert captured.get("include") == ["reasoning.encrypted_content"]
 
 
+class TestCodexAuxiliaryNoneTypeFallback:
+    def test_sdk_none_type_parser_bug_falls_back_to_raw_sse(self):
+        class _FakeStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                return iter([])
+
+            def get_final_response(self):
+                raise TypeError("'NoneType' object is not iterable")
+
+        real_client = MagicMock()
+        real_client.api_key = "tok"
+        real_client.base_url = "https://chatgpt.com/backend-api/codex"
+        real_client.responses.stream = lambda **kwargs: _FakeStream()
+
+        adapter = _CodexCompletionsAdapter(real_client, "gpt-5.4")
+
+        recovered = SimpleNamespace(
+            output=[SimpleNamespace(
+                type="message",
+                content=[SimpleNamespace(type="output_text", text="Recovered title")],
+            )],
+            usage=SimpleNamespace(input_tokens=3, output_tokens=2, total_tokens=5),
+        )
+
+        with patch("agent.codex_runtime._raw_chatgpt_codex_sse_stream", return_value=recovered) as raw_fallback:
+            response = adapter.create(messages=[{"role": "user", "content": "hi"}])
+
+        assert response.choices[0].message.content == "Recovered title"
+        assert response.usage.total_tokens == 5
+        raw_fallback.assert_called_once()
+
+
 class TestVisionAutoSkipsKimiCoding:
     """_resolve_auto vision branch skips providers that have no vision on
     their main endpoint (e.g. Kimi Coding Plan /coding) and falls through
